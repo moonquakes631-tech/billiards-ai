@@ -1,0 +1,188 @@
+"""Suggest the last stationary cue-ball frame in a single-shot frontal clip."""
+import cv2
+import numpy as np
+
+
+def read_ball_region(path, video, seed, shaft_end, axis, normal, short_side):
+    corners = np.asarray([
+        shaft_end + ahead * axis + side * normal
+        for ahead in (-.05 * short_side, .27 * short_side)
+        for side in (-.108 * short_side, .108 * short_side)
+    ])
+    origin = np.maximum(0, np.floor(corners.min(axis=0))).astype(int)
+    end = np.minimum((video.width, video.height), np.ceil(corners.max(axis=0))).astype(int)
+    x, y = origin
+    right, bottom = end
+    if right - x < 24 or bottom - y < 24:
+        raise ValueError("杆身指向的区域靠近画面边缘，请手动标记触球帧。")
+
+    start, stop = np.searchsorted(video.times, video.times[seed] + np.array([-8., 8.]))
+    capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
+    frames = []
+    try:
+        capture.set(cv2.CAP_PROP_POS_FRAMES, int(start))
+        for _ in range(start, stop):
+            ok, frame = capture.read()
+            if not ok:
+                break
+            gray = cv2.cvtColor(frame[y:bottom, x:right], cv2.COLOR_BGR2GRAY)
+            frames.append(cv2.GaussianBlur(gray, (3, 3), .6))
+    finally:
+        capture.release()
+    if len(frames) < 8:
+        raise ValueError("母球前后的画面太少，请手动标记触球帧。")
+    return frames, origin, int(start)
+
+
+def ball_candidates(frames, references, shaft_end, axis, normal, short_side):
+    shape = np.asarray(frames[0].shape[::-1])
+    angles = np.linspace(0, 2 * np.pi, 32, endpoint=False)
+    rays = np.column_stack((np.cos(angles), np.sin(angles)))
+    lower = rays @ axis >= 0
+    candidates = []
+    for reference in references:
+        gray = frames[reference]
+        circles = cv2.HoughCircles(
+            cv2.GaussianBlur(gray, (5, 5), 1.1), cv2.HOUGH_GRADIENT, 1.0,
+            max(9, short_side * .008), param1=80, param2=19,
+            minRadius=max(4, int(short_side * .010)), maxRadius=max(6, int(short_side * .050)),
+        )
+        if circles is None:
+            continue
+        for x, y, radius in circles[0]:
+            center = np.array([x, y])
+            advance = float((center - shaft_end) @ axis)
+            lateral = abs(float((center - shaft_end) @ normal))
+            if not max(9, .65 * radius) < advance < short_side * .22:
+                continue
+            if lateral > max(17, 1.55 * radius):
+                continue
+            samples = np.rint(center + radius * np.array([.85, 1.17])[:, None, None] * rays).astype(int)
+            if (samples < 0).any() or (samples >= shape).any():
+                continue
+            tones = gray[samples[:, :, 1], samples[:, :, 0]].astype(float)
+            edge = abs(tones[0] - tones[1])
+            score = (.75 * np.minimum(edge[lower], 85).mean()
+                     + .25 * np.minimum(edge[~lower], 70).mean()
+                     - .38 * lateral - .05 * advance)
+            if score >= 18:
+                candidates.append((float(score), int(reference), center, float(radius)))
+
+    selected = []
+    for item in sorted(candidates, key=lambda item: item[0], reverse=True):
+        _, _, center, radius = item
+        if any(np.linalg.norm(center - previous) < .45 * radius
+               and abs(radius - old_radius) < .25 * radius for _, _, previous, old_radius in selected):
+            continue
+        selected.append(item)
+        if len(selected) == 5:
+            break
+    return selected
+
+
+def refine_peak(before, peak, after):
+    curvature = before - 2 * peak + after
+    return float(np.clip(.5 * (before - after) / curvature, -.5, .5)) if curvature < -1e-6 else 0.
+
+
+def track_ball(frames, reference, center, radius):
+    cx, cy = np.rint(center).astype(int)
+    half_width = max(4, int(.94 * radius))
+    above, below = max(3, int(.2 * radius)), int(1.18 * radius)
+    reach = max(15, int(1.95 * radius))
+    height, width = frames[0].shape
+    if cx - half_width < 0 or cy - above < 0 or cx + half_width >= width or cy + below >= height:
+        return None
+    # The lower part of the ball is less likely to overlap the cue or the bridge hand.
+    template = frames[reference][cy - above:cy + below + 1, cx - half_width:cx + half_width + 1]
+    if template.std() < 8:
+        return None
+    left, top = max(0, cx - half_width - reach), max(0, cy - above - reach)
+    right, bottom = min(width, cx + half_width + reach + 1), min(height, cy + below + reach + 1)
+    track = []
+    for frame in frames:
+        match = cv2.matchTemplate(frame[top:bottom, left:right], template, cv2.TM_CCOEFF_NORMED)
+        _, quality, _, (x, y) = cv2.minMaxLoc(match)
+        dx = refine_peak(match[y, x-1], quality, match[y, x+1]) if 0 < x < match.shape[1]-1 else 0.
+        dy = refine_peak(match[y-1, x], quality, match[y+1, x]) if 0 < y < match.shape[0]-1 else 0.
+        track.append((left + x + half_width + dx, top + y + above + dy, quality))
+    return np.asarray(track)
+
+
+def background_motion(before, after, center, radius, axis, normal):
+    y, x = np.indices(before.shape)
+    rx, ry = x - center[0], y - center[1]
+    advance = rx * axis[0] + ry * axis[1]
+    lateral = abs(rx * normal[0] + ry * normal[1])
+    mask = ((rx**2 + ry**2 > (1.8 * radius)**2)
+            & ((advance > 0) | (lateral > 2.2 * radius))).astype(np.uint8) * 255
+    features = cv2.goodFeaturesToTrack(before, 45, .012, 6, mask=mask)
+    if features is None or len(features) < 5:
+        return 0.
+    moved, valid, error = cv2.calcOpticalFlowPyrLK(before, after, features, None, winSize=(17, 17))
+    if moved is None or valid is None or error is None:
+        return 0.
+    usable = (valid.ravel() == 1) & (error.ravel() < 16)
+    if usable.sum() < 5:
+        return 0.
+    flow = moved[usable, 0] - features[usable, 0]
+    median = np.median(flow, axis=0)
+    if np.median(np.linalg.norm(flow - median, axis=1)) > 1.0:
+        return 0.
+    return float(median @ axis)
+
+
+def first_motion(frames, track, radius, axis, normal, fps):
+    forward = track[:, :2] @ axis
+    steps = np.diff(forward, prepend=forward[0])
+    quality = track[:, 2]
+    rest = max(4, min(14, round(fps * .12)))
+    follow = max(3, min(7, round(fps * .09)))
+    for index in range(rest + 1, len(track) - 2):
+        recent = steps[index - rest:index]
+        drift = float(np.median(recent))
+        noise = float(np.median(abs(recent - drift)))
+        threshold = max(.65, .024 * radius, 4 * noise)
+        if (abs(drift) > max(.85, .035 * radius)
+                or np.count_nonzero(quality[index - rest:index] >= .80) < rest - 1
+                or np.percentile(abs(recent - drift), 85) > max(1.25, .05 * radius)
+                or quality[index] < .70 or steps[index] - drift < threshold):
+            continue
+        last = min(len(track), index + follow)
+        continuing = steps[index:last] - drift
+        reliable = (continuing >= .55 * threshold) & (quality[index:last] >= .60)
+        if not reliable[1:].any():
+            continue
+        confirmation = index + int(np.flatnonzero(reliable)[-1])
+        distance = forward[confirmation] - forward[index - 1] - drift * (confirmation - index + 1)
+        if distance < max(3.5, .22 * radius):
+            continue
+        shift = background_motion(frames[index - 1], frames[confirmation], track[index - 1, :2],
+                                  radius, axis, normal)
+        if distance - max(0., shift) < max(3., .19 * radius):
+            continue
+        return index
+    return None
+
+
+def suggest_contact(path, video, seed, points):
+    first, shaft_end = sorted(np.asarray(points, dtype=float), key=lambda item: (item[1], item[0]))
+    axis = shaft_end - first
+    length = np.linalg.norm(axis)
+    if length < 16:
+        raise ValueError("请先在同一段清晰杆身上标记两个位置。")
+    axis /= length
+    normal = np.array([axis[1], -axis[0]])
+    short_side = min(video.width, video.height)
+    frames, origin, start = read_ball_region(path, video, seed, shaft_end, axis, normal, short_side)
+    sample_times = video.times[seed] + np.array([-2.2, -.95, -.55, -.30, -.12, 0., .35, 1.1])
+    references = np.unique(np.clip(np.searchsorted(video.times, sample_times) - start, 0, len(frames) - 1))
+    candidates = ball_candidates(frames, references, shaft_end - origin, axis, normal, short_side)
+    for _, reference, center, radius in candidates:
+        track = track_ball(frames, reference, center, radius)
+        if track is None:
+            continue
+        moving = first_motion(frames, track, radius, axis, normal, video.fps)
+        if moving is not None:
+            return start + moving - 1
+    raise ValueError("未找到足够清晰的母球起动。可在靠近击球的清晰帧重标杆身，或逐帧手动确认。")
