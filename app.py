@@ -344,7 +344,7 @@ def results_view(report):
               </div>
             </div>
         """)
-        st.caption("滚轮以光标为中心缩放，放大后可拖动画面。青色是杆身，橙点是下巴，橙线为下巴到杆轴的距离。眼角仅辅助定位面部，不参与评分。")
+        st.caption("滚轮以光标为中心缩放，放大后可拖动画面。青色是杆身，橙点是下巴，橙线为下巴到杆轴的距离。")
     with trace.container(key="cue-replay-plot"):
         st.write("**横向偏移随时间变化**")
         replay_sync(key="replay-clock", data={
@@ -409,7 +409,7 @@ def main():
                f"{len(video.times)} 帧 · {video.timing}")
 
     available = face_ready()
-    use_face = st.checkbox("分析下巴与头部对齐", disabled=not available, key=f"face-{state.picker_key}")
+    use_face = st.checkbox("分析下巴与杆轴对齐", disabled=not available, key=f"face-{state.picker_key}")
     if not available:
         st.caption("面部识别未安装；可在项目目录运行 setup_pose.ps1，原有球杆分析不受影响。")
     face_selection = None

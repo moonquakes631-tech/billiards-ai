@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 
 
-def read_ball_region(path, video, start, stop, shaft_end, axis, normal, short_side):
+def read_ball_region(path, video, start, stop, shaft_end, axis, normal, short_side, *, color=False):
     corners = np.asarray([
         shaft_end + ahead * axis + side * normal
         for ahead in (-.05 * short_side, .27 * short_side)
@@ -24,14 +24,18 @@ def read_ball_region(path, video, start, stop, shaft_end, axis, normal, short_si
             ok, frame = capture.read()
             if not ok:
                 break
-            gray = cv2.cvtColor(frame[y:bottom, x:right], cv2.COLOR_BGR2GRAY)
-            frames.append(cv2.GaussianBlur(gray, (3, 3), .6))
+            region = frame[y:bottom, x:right]
+            if color:
+                frames.append(region.copy())
+            else:
+                gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+                frames.append(cv2.GaussianBlur(gray, (3, 3), .6))
     finally:
         capture.release()
     return frames, origin
 
 
-def ball_candidates(frames, references, shaft_end, axis, normal, short_side):
+def ball_candidates(frames, references, shaft_end, axis, normal, short_side, *, limit=5):
     shape = np.asarray(frames[0].shape[::-1])
     angles = np.linspace(0, 2 * np.pi, 32, endpoint=False)
     rays = np.column_stack((np.cos(angles), np.sin(angles)))
@@ -72,13 +76,40 @@ def ball_candidates(frames, references, shaft_end, axis, normal, short_side):
                and abs(radius - old_radius) < .25 * radius for _, _, previous, old_radius in selected):
             continue
         selected.append(item)
-        if len(selected) == 5:
+        if len(selected) == limit:
             break
     return selected
 
 
+def fit_silhouette(lab, center, radius, axis, normal, rays):
+    """Fit both visible flanks of the ball, away from the cue and contact shadow."""
+    shifts = np.array([-3., 0., 3.])
+    centers = np.asarray([center + dx * normal + dy * axis for dx in shifts for dy in shifts])
+    sizes = np.arange(max(4., radius - 5.), radius + 6., 1.)
+    rings = sizes[:, None] * np.array([.86, 1.15, 1.66])[None, :]
+    positions = centers[:, None, None, None, :] + rings[None, :, :, None, None] * rays
+    height, width = lab.shape[:2]
+    in_view = ((positions >= 0) & (positions < [width - 1, height - 1])).all(axis=(2, 4))
+    flat = positions.reshape(-1, len(rays), 2).astype(np.float32)
+    colors = cv2.remap(lab, flat[:, :, 0], flat[:, :, 1], cv2.INTER_LINEAR)
+    inner, outer, background = colors.reshape(*positions.shape[:4], 3).transpose(2, 0, 1, 3, 4)
+    weights = np.array([.32, 1., 1.])
+    inner_dist = np.linalg.norm((inner - background) * weights, axis=-1)
+    outer_dist = np.linalg.norm((outer - background) * weights, axis=-1)
+    change = inner_dist - outer_dist
+    edge = in_view & (outer_dist < 24) & (change >= 9)
+    halves = np.array_split(edge, 2, axis=-1)
+    valid = (halves[0].mean(axis=-1) >= .50) & (halves[1].mean(axis=-1) >= .50)
+    strength = edge.mean(axis=-1) + .012 * np.mean(np.where(edge, np.minimum(change, 55), 0), axis=-1)
+    if not valid.any():
+        return None
+    strength[~valid] = -1
+    location, size = np.unravel_index(int(strength.argmax()), strength.shape)
+    return float(strength[location, size]), centers[location], float(sizes[size])
+
+
 def estimate_ball_diameter(path, video, seed, points):
-    """Estimate an image-space ball diameter from a stable temporal cluster."""
+    """Measure a stable ball silhouette near the cue at the confirmed contact."""
     first, tip = sorted(np.asarray(points, dtype=float), key=lambda point: (point[1], point[0]))
     axis = tip - first
     length = float(np.linalg.norm(axis))
@@ -86,48 +117,65 @@ def estimate_ball_diameter(path, video, seed, points):
         return None, 0, 9
     axis /= length
     normal = np.array([axis[1], -axis[0]])
+    scale = min(video.width, video.height)
     span = max(4, round(video.fps * .24))
     start, stop = max(0, seed - span), min(len(video.times), seed + 1)
-    frames, origin = read_ball_region(path, video, start, stop, tip, axis, normal,
-                                     min(video.width, video.height))
-    if len(frames) < 3:
-        return None, 0, 9
-    references = np.unique(np.rint(np.linspace(0, len(frames) - 1, 9)).astype(int))
-    candidates = []
-    for reference in references:
-        candidates.extend(ball_candidates(frames, [int(reference)], tip - origin, axis, normal,
-                                         min(video.width, video.height)))
+    colors, origin = read_ball_region(path, video, start, stop, tip, axis, normal, scale, color=True)
+    if len(colors) < 4:
+        return None, 0, len(colors)
+    gray = [cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (3, 3), .6)
+            for frame in colors]
+    references = np.unique(np.rint(np.linspace(0, len(gray) - 1, 9)).astype(int))
+    flank = np.linspace(.72, 1.70, 9)
+    angles = np.concatenate((-flank, flank))
+    rays = np.cos(angles)[:, None] * axis + np.sin(angles)[:, None] * normal
     clusters = []
-    for candidate in sorted(candidates, key=lambda item: item[0], reverse=True):
-        _, reference, center, radius = candidate
-        matches = [(np.linalg.norm(center - np.median([item[2] for item in cluster], axis=0)), index)
-                   for index, cluster in enumerate(clusters)]
-        if matches and min(matches)[0] < max(12, .7 * radius):
-            clusters[min(matches)[1]].append(candidate)
-        else:
-            clusters.append([candidate])
+    for reference in references:
+        lab = cv2.cvtColor(colors[reference], cv2.COLOR_BGR2LAB).astype(np.float32)
+        candidates = ball_candidates(gray, [int(reference)], tip - origin, axis, normal,
+                                     scale, limit=12)
+        qualified = []
+        for _, _, center, radius in candidates:
+            rim = fit_silhouette(lab, center, radius, axis, normal, rays)
+            if rim is not None:
+                support, refined_center, refined_radius = rim
+                qualified.append((support, int(reference), refined_center, refined_radius))
+        for candidate in sorted(qualified, key=lambda item: item[0], reverse=True):
+            _, number, center, radius = candidate
+            matches = []
+            for cluster in clusters:
+                old_center = np.median([item[2] for item in cluster], axis=0)
+                old_radius = np.median([item[3] for item in cluster])
+                distance = np.linalg.norm(center - old_center)
+                if distance <= .50 * old_radius and abs(radius - old_radius) <= .20 * old_radius:
+                    matches.append((distance, cluster))
+            if not matches:
+                clusters.append([candidate])
+            else:
+                cluster = min(matches, key=lambda item: item[0])[1]
+                if not any(item[1] == number for item in cluster):
+                    cluster.append(candidate)
 
-    scale = min(video.width, video.height)
     plausible = []
     for cluster in clusters:
-        frame_count = len({item[1] for item in cluster})
-        center = np.median([item[2] for item in cluster], axis=0)
-        radius = float(np.median([item[3] for item in cluster]))
-        advance = float((center - (tip - origin)) @ axis)
-        lateral = abs(float((center - (tip - origin)) @ normal))
-        if (frame_count < 4 or radius < .018 * scale or radius > .05 * scale
-                or advance < radius or advance > .22 * scale
-                or lateral > max(17, 1.55 * radius)):
+        if len(cluster) < 4:
             continue
-        radii = np.asarray([item[3] for item in cluster], dtype=float)
-        median = float(np.median(radii))
-        mad = float(np.median(np.abs(radii - median)))
-        if mad / median <= .25:
-            plausible.append((advance / median, median, frame_count))
+        center = np.median([item[2] for item in cluster], axis=0)
+        radii = np.asarray([item[3] for item in cluster])
+        radius = float(np.median(radii))
+        ahead = (center - (tip - origin)) @ axis
+        side = abs((center - (tip - origin)) @ normal)
+        if (radius < .018 * scale or ahead < .8 * radius or side > radius
+                or np.median(abs(radii - radius)) > .12 * radius):
+            continue
+        # Prefer the nearby ball backed by the strongest, most repeatable full rim.
+        support = float(np.median([item[0] for item in cluster]))
+        cost = (ahead + side) / scale - .12 * support - .06 * len(cluster) / len(references)
+        plausible.append((cost, radius, len(cluster)))
     if not plausible:
         return None, 0, len(references)
-    _, radius, frame_count = min(plausible)
-    return 2 * radius, frame_count, len(references)
+    _, radius, coverage = min(plausible)
+    return 2 * radius, coverage, len(references)
 
 
 def refine_peak(before, peak, after):
