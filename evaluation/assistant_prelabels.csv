@@ -1,0 +1,5 @@
+﻿video,shot_id,player_id,rater_id,camera_setup_id,clip_usable,unusable_reason,contact_last_static_frame,shaft_reference_frame,shaft_x1_px,shaft_y1_px,shaft_x2_px,shaft_y2_px,stroke_straightness_score_0_5,chin_alignment_score_0_5,confidence_1_5,notes,review_status,contact_frame_source,contact_review_status,shaft_review_status
+A003.mp4,1,,assistant_visual_prelabel,front_A,yes,,287,279,549,887,551,933,,,2,第287帧静止，第288帧开始移动；杆身点来自内置预设。,confirmed_by_user,assistant_visual_frame_review,confirmed_by_user,confirmed_by_user
+A004.mp4,1,,assistant_visual_prelabel,front_A,yes,,124,116,538,842,535,880,,,2,第124帧静止，第125帧开始移动；杆身点来自内置预设。,confirmed_by_user,assistant_visual_frame_review,confirmed_by_user,confirmed_by_user
+A007.mp4,1,,assistant_visual_prelabel,front_A,yes,,357,345,508,866,517,914,,,2,第357帧静止，第358帧开始移动；杆身点来自内置预设。,confirmed_by_user,assistant_visual_frame_review,confirmed_by_user,confirmed_by_user
+IMG_0192.MP4,1,,assistant_visual_prelabel,front_B,yes,,136,129,472,829,452,966,,,2,第136帧静止，第137帧开始移动；杆身点来自调试标记。,confirmed_by_user,assistant_visual_frame_review,confirmed_by_user,confirmed_by_user

@@ -1,10 +1,13 @@
 .conda/
 .venv/
+/.venv-pose/
 .conda-cache/
 .verify-*/
 .setup-*/
+/.cue-*/
 __pycache__/
 *.py[cod]
 /tools/ffmpeg/
+/tools/mediapipe/
 /.streamlit/secrets.toml
 /.env
