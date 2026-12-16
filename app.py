@@ -1,5 +1,6 @@
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from hashlib import sha256
+from math import ceil
 from pathlib import Path
 from uuid import uuid4
 from tempfile import TemporaryDirectory
@@ -9,8 +10,10 @@ import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
-from cue_analysis import ROOT, analyse, inspect, read_frame
+from cue_analysis import MIN_TRACKED_FRACTION, MIN_TRACKED_FRAMES, ROOT, analyse, inspect, read_frame
 from cue_contact import suggest_contact
+from face_analysis import FACE_MODEL, FaceSelection, chin_summary, ready as face_ready
+from scoring import RUBRIC_VERSION, score_front
 
 
 # Frame numbers here are zero-based source indices. The UI shows one-based frames.
@@ -20,6 +23,8 @@ SAMPLES = {
     "A007.mp4": (358, 344, [(508, 866), (517, 914)], 25),
     "微信正面.mp4": (179, 174, [(377, 684), (376, 731)], 18),
 }
+FRONT_VIDEOS = ROOT.parent / "台球正面视频"
+VIDEO_TYPES = ("mp4", "mov", "m4v", "avi", "mkv")
 
 st.set_page_config(page_title="台球 · 单杆动作分析", layout="wide")
 st.html("""
@@ -50,7 +55,7 @@ st.html("""
 </style>
 """)
 st.title("台球单杆动作分析")
-st.caption("用正面视频测量触球前横摆和触球后跟进偏移。")
+st.caption("正面分析与试行评分：球杆运杆直线、下巴与杆轴对齐。")
 
 frame_view = st.components.v2.component(
     "cue-frame-view",
@@ -139,17 +144,28 @@ def preview(path, index):
 def select_video():
     mode, selection = st.columns([1, 2])
     with mode:
-        source = st.radio("视频来源", ["试拍样例", "本地上传"], horizontal=True)
+        source = st.radio("视频来源", ["试拍样例", "正面素材", "本地上传"], horizontal=True)
     with selection:
         if source == "试拍样例":
             name = st.selectbox("选择试拍视频", list(SAMPLES))
             return ROOT / "samples" / name, SAMPLES[name]
-        uploaded = st.file_uploader("上传一段单杆视频", type=["mp4", "mov", "m4v", "avi", "mkv"])
+        if source == "正面素材":
+            paths = sorted(
+                (path.relative_to(FRONT_VIDEOS).as_posix() for path in FRONT_VIDEOS.rglob("*")
+                 if path.suffix[1:].lower() in VIDEO_TYPES and path.is_file()),
+                key=str.casefold,
+            )
+            if not paths:
+                st.info("将视频放入项目旁的「台球正面视频」文件夹，然后刷新页面。")
+                return None, None
+            name = st.selectbox("选择正面视频", paths)
+            return FRONT_VIDEOS / name, None
+        uploaded = st.file_uploader("上传一段单杆视频", type=VIDEO_TYPES)
     if uploaded is None:
         return None, None
     buffer = uploaded.getbuffer()
     if "uploads" not in st.session_state:
-        st.session_state.uploads = TemporaryDirectory(prefix="cue-uploads-")
+        st.session_state.uploads = TemporaryDirectory(prefix=".cue-uploads-", dir=ROOT)
     path = (Path(st.session_state.uploads.name)
             / (sha256(buffer).hexdigest() + Path(uploaded.name).suffix.lower()))
     if not path.exists():
@@ -169,7 +185,7 @@ def initialize(path, preset, video):
     state.update(current_path=str(path), frame_number=min(len(video.times), suggested + 1),
                  frame_slider=min(len(video.times), suggested + 1), contact=None,
                  seed_frame=seed, seed_points=points, search=search, revision=0, report=None,
-                 contact_candidate=None, preview_jump=None)
+                 contact_candidate=None, preview_jump=None, player_pick=None)
     state.picker_key = uuid4().hex
 
 
@@ -192,7 +208,7 @@ def frame_controls(video):
     return state.frame_number - 1
 
 
-def mark_shaft(path, video, index):
+def mark_shaft(path, video, index, pick_player=False):
     state = st.session_state
     points = state.seed_points if state.seed_frame == index else []
     focus = np.mean(state.seed_points, axis=0).tolist() if state.seed_points else None
@@ -200,9 +216,18 @@ def mark_shaft(path, video, index):
         key=f"preview-{state.picker_key}",
         data={"jpeg": preview(path, index), "frame": index, "width": video.width,
               "height": video.height, "points": points, "focus": focus, "revision": state.revision,
-              "minSpan": 16, "viewer": state.picker_key},
+               "minSpan": 16, "viewer": state.picker_key, "pickPlayer": pick_player,
+               "player": state.player_pick[1] if state.player_pick and state.player_pick[0] == index else None},
         on_segment_change=lambda: None,
+        on_player_change=lambda: None,
     )
+    player = result.get("player")
+    if pick_player and player and player.get("frame") == index:
+        point = np.asarray(player.get("point"), dtype=float)
+        if (point.shape == (2,) and np.isfinite(point).all()
+                and (point >= 0).all() and (point < [video.width, video.height]).all()):
+            state.player_pick = (index, tuple(point.tolist()))
+            st.rerun()
     mark = result.get("segment")
     if mark and mark.get("frame") == index:
         points = np.asarray(mark.get("points"), dtype=float)
@@ -225,13 +250,67 @@ def fmt(value):
 def results_view(report):
     data, metrics, (fps, slots), clip = report
     st.subheader("分析结果")
-    before, after = st.columns(2)
-    for card, key, label in ((before, "before", "击球前横摆"), (after, "after", "击球后跟进偏移")):
-        value, tracked, total = metrics[key]
-        card.metric(label, fmt(value))
-        card.caption(f"有效跟踪 {tracked}/{total} 帧" if total else "视频在该阶段没有帧")
-    if any(item[0] is None for item in metrics.values()):
-        st.warning("有分项的有效画面或参考位置不足。可缩小时间窗，或重选击球前后都清晰的杆身。")
+    chin_distance, chin_frames, chin_total = chin_summary(data) if 'chin_to_cue_px' in data else (None, 0, 0)
+    ball_diameter = data.attrs.get('ball_diameter_px')
+    score = score_front(metrics['before'][0], chin_distance, ball_diameter)
+    st.subheader("正面动作评分 · 试行")
+    if score.total is None:
+        st.metric("综合分", "暂不可评分")
+        reasons = []
+        if metrics['before'][0] is None:
+            reasons.append("运杆轨迹有效帧不足")
+        if chin_distance is None:
+            reasons.append("下巴与杆轴同时有效帧不足")
+        if ball_diameter is None:
+            reasons.append("球径无法稳定估计")
+        st.info("、".join(reasons) + "。请检查标记/回放后重试；缺失项不会按 0 分计算。")
+    else:
+        st.metric("综合分（满分 100）", f"{score.total:.0f}")
+    stroke_card, chin_card = st.columns(2)
+    stroke_card.metric("运杆直线", f"{score.stroke_points}/5" if score.stroke_points is not None else "暂不可评")
+    stroke_card.caption(f"横摆约 {score.stroke_ratio:.2f} 个球径 · 权重 80%"
+                        if score.stroke_ratio is not None else "需要有效的击球前杆身轨迹")
+    chin_card.metric("下巴对杆轴", f"{score.chin_points}/5" if score.chin_points is not None else "暂不可评")
+    chin_card.caption(f"偏离约 {score.chin_ratio:.2f} 个球径 · 权重 20%"
+                      if score.chin_ratio is not None else "需要有效的下巴和杆轴测量")
+    ball_frames, ball_samples = data.attrs.get('ball_diameter_frames', (0, 9))
+    st.caption(f"规则 {RUBRIC_VERSION} · 暂定分档，尚未用教练评分校准；球径 {ball_diameter:.1f} px（候选帧 {ball_frames}/{ball_samples}）。"
+               if ball_diameter is not None else f"规则 {RUBRIC_VERSION} · 球径估计不可靠，本次不出分。")
+    with st.expander("试行分档（待教练核对）"):
+        st.table([
+            {"分数": "5", "运杆横摆 / 球径": "≤0.05", "下巴离杆轴 / 球径": "≤0.10"},
+            {"分数": "4", "运杆横摆 / 球径": ">0.05–0.10", "下巴离杆轴 / 球径": ">0.10–0.20"},
+            {"分数": "3", "运杆横摆 / 球径": ">0.10–0.20", "下巴离杆轴 / 球径": ">0.20–0.35"},
+            {"分数": "2", "运杆横摆 / 球径": ">0.20–0.35", "下巴离杆轴 / 球径": ">0.35–0.50"},
+            {"分数": "1", "运杆横摆 / 球径": ">0.35–0.50", "下巴离杆轴 / 球径": ">0.50–0.75"},
+            {"分数": "0", "运杆横摆 / 球径": ">0.50", "下巴离杆轴 / 球径": ">0.75"},
+        ])
+        st.caption("综合分 = 运杆 0–5 分 × 16 + 下巴 0–5 分 × 4。边界含于较高分档。" )
+
+    with st.expander("查看原始像素测量与跟踪覆盖率"):
+        st.caption("像素是内部测量量；上方试行分数按球径归一化。击球后偏移目前只作诊断，不计入这两项正面评分。")
+        before, after = st.columns(2)
+        for card, key, label, meaning in (
+            (before, "before", "击球前横摆", "击球前杆身横向位置的第 95 百分位减第 5 百分位。"),
+            (after, "after", "击球后跟进偏移", "击球后杆身偏离击球前参考线的绝对距离，第 95 百分位。"),
+        ):
+            value, tracked, total = metrics[key]
+            card.metric(label, fmt(value), help=meaning)
+            card.caption(f"有效跟踪 {tracked}/{total} 帧（{tracked / total:.0%}）"
+                         if total else "视频在该阶段没有帧")
+            if value is None and total:
+                required = max(MIN_TRACKED_FRAMES[key], ceil(total * MIN_TRACKED_FRACTION))
+                if tracked < required:
+                    card.caption(f"本时窗至少需要 {required} 帧有效跟踪，当前不足。")
+                elif key == "after":
+                    card.caption("击球前有效跟踪不足，未能建立偏移参考线。")
+        if any(item[0] is None for item in metrics.values()):
+            st.warning("跟踪不足不代表动作不好；请检查回放，或重选击球前后都清晰的杆身。")
+    if 'chin_to_cue_px' in data:
+        if data.attrs.get('face_warning'):
+            st.warning(data.attrs['face_warning'])
+        elif not FACE_MODEL.is_file():
+            st.info("未安装面部模型。运行 setup_pose.ps1 可补装。")
 
     replay, trace = st.columns([1, 2])
     with replay.container(key="cue-replay-media"):
@@ -265,7 +344,7 @@ def results_view(report):
               </div>
             </div>
         """)
-        st.caption("滚轮以光标为中心缩放，放大后可拖动画面。青色是杆身，白线是测量位置，黄圈是击球前参考位置。")
+        st.caption("滚轮以光标为中心缩放，放大后可拖动画面。青色是杆身，橙点是下巴，橙线为下巴到杆轴的距离。眼角仅辅助定位面部，不参与评分。")
     with trace.container(key="cue-replay-plot"):
         st.write("**横向偏移随时间变化**")
         replay_sync(key="replay-clock", data={
@@ -329,13 +408,28 @@ def main():
     st.caption(f"{video.width} × {video.height} · {video.fps:.2f} fps · "
                f"{len(video.times)} 帧 · {video.timing}")
 
+    available = face_ready()
+    use_face = st.checkbox("分析下巴与头部对齐", disabled=not available, key=f"face-{state.picker_key}")
+    if not available:
+        st.caption("面部识别未安装；可在项目目录运行 setup_pose.ps1，原有球杆分析不受影响。")
+    face_selection = None
+    pick_player = False
+    if use_face:
+        pick_player = st.toggle("切换到选球员模式", key=f"pick-player-{state.picker_key}",
+                                help="在靠近击球且脸部清楚的一帧点球员脸部中央；关闭后恢复杆身标记。")
+        if state.player_pick:
+            face_selection = FaceSelection(*state.player_pick)
+            st.caption(f"球员标记在第 {face_selection.frame + 1} 帧。")
+        else:
+            st.info("打开选球员模式，在击球附近的一帧点目标球员的脸部中央。")
+
     viewer, controls = st.columns([3, 2], gap="large")
     with viewer:
         st.subheader("检查视频帧")
         index = frame_controls(video)
         st.caption(f"第 {index + 1} 帧 · {video.times[index]:.3f} s")
         try:
-            mark_shaft(path, video, index)
+            mark_shaft(path, video, index, pick_player)
         except ValueError as error:
             st.error(str(error))
     with controls:
@@ -355,11 +449,24 @@ def main():
             st.caption("先点两点并确认杆身，程序才能沿杆身方向找母球。")
         if state.contact_candidate is not None:
             candidate = state.contact_candidate
-            st.info(f"自动候选为第 {candidate + 1} 帧。检测到第 {candidate + 2} 帧开始移动。"
+            st.info(f"自动建议：第 {candidate + 1} 帧。程序估计母球在第 {candidate + 2} 帧开始移动。"
                     "可以在左侧前后调几帧，再确认当前帧。")
             if st.button("忽略候选"):
                 state.contact_candidate = None
                 st.rerun()
+        if st.checkbox("并排核对当前帧和下一帧", key=f"contact-check-{state.picker_key}"):
+            if index + 1 >= len(video.times):
+                st.caption("当前已是最后一帧，请向前调整。")
+            else:
+                try:
+                    images = [b64decode(preview(path, number)) for number in (index, index + 1)]
+                except (ValueError, cv2.error) as error:
+                    st.warning(f"无法生成对照预览：{error}")
+                else:
+                    for column, image, number in zip(st.columns(2), images, (index, index + 1)):
+                        column.image(image, caption=f"第 {number + 1} 帧 · {video.times[number]:.3f} s",
+                                     width="stretch")
+                    st.caption("用左侧 ±1 移动当前帧，直到左图母球仍静止、右图刚开始移动。")
         if st.button("将当前帧标为触球", width="stretch"):
             state.contact = index
             state.contact_candidate = None
@@ -385,18 +492,23 @@ def main():
             search = st.slider("横向搜索半宽（原画面像素）", 8, 70,
                                key=f"search-{state.picker_key}", value=state.search)
         options = (state.contact, state.seed_frame, tuple(map(tuple, state.seed_points)),
-                   before, after, search)
+                   before, after, search, face_selection)
         ready = (state.contact is not None and state.seed_frame is not None
                  and state.contact_candidate is None)
         if ready and state.contact in (0, len(video.times) - 1):
             st.warning("请选择视频中间的触球帧，给击球前后各留一段画面。")
             ready = False
+        if use_face and face_selection is None:
+            ready = False
+        if ready and face_selection and not -before <= video.times[face_selection.frame] - video.times[state.contact] < after:
+            st.warning("球员标记不在分析时窗内，请在触球附近重新点选球员。")
+            ready = False
         if st.button("开始分析", type="primary", disabled=not ready, width="stretch"):
             state.report = None
             try:
-                with st.spinner("正在定位球杆并生成回放…"), TemporaryDirectory(prefix="cue-result-") as temp:
+                with st.spinner("正在定位球杆并生成回放…"), TemporaryDirectory(prefix=".cue-result-", dir=ROOT) as temp:
                     output = Path(temp) / "cue-replay.mp4"
-                    result = analyse(path, video, *options, output)
+                    result = analyse(path, video, *options[:-1], output, face_selection=face_selection)
                     state.report = (options, *result, output.read_bytes())
             except (ValueError, OSError, cv2.error) as error:
                 st.error(f"分析失败。{error}")

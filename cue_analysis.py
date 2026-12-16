@@ -8,10 +8,15 @@ import cv2
 import numpy as np
 import pandas as pd
 
+from cue_contact import estimate_ball_diameter
+from face_analysis import FaceFrames, chin_alignment, draw_face
+
 ROOT = Path(__file__).resolve().parent
 FFMPEG = ROOT / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe"
 FFPROBE = FFMPEG.with_name("ffprobe.exe")
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+MIN_TRACKED_FRAMES = {"before": 5, "after": 3}
+MIN_TRACKED_FRACTION = .6
 
 
 @dataclass
@@ -196,7 +201,8 @@ def summarize(data):
         total = len(segment)
         usable = int(segment.tracked.sum())
         measure = None
-        if len(values) >= (5 if phase == "before" else 3) and len(values) / total >= .6:
+        if (total and len(values) >= MIN_TRACKED_FRAMES[phase]
+                and len(values) / total >= MIN_TRACKED_FRACTION):
             if phase == "before":
                 lo, hi = np.percentile(values, [5, 95])
                 measure = float(hi - lo)
@@ -206,12 +212,19 @@ def summarize(data):
     return result
 
 
-def analyse(path, video, contact, seed_frame, points, before, after, search, destination):
+def analyse(path, video, contact, seed_frame, points, before, after, search, destination, face_selection=None):
     times = video.times - video.times[contact]
     lo, hi = np.searchsorted(times, [-before, after], side="left")
     tracker = CueTracker(read_frame(path, seed_frame), points, search)
     capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
     hits = {}
+    face_warning = None
+    faces = {}
+    face_landmarks = {}
+    face_dir = Path(destination).parent / 'face-input'
+    if face_selection is not None:
+        face_dir.mkdir(exist_ok=True)
+    face_frames = FaceFrames(face_dir, face_selection) if face_selection is not None else None
     prior = tracker.local.offset
     try:
         capture.set(cv2.CAP_PROP_POS_FRAMES, int(lo))
@@ -219,6 +232,12 @@ def analyse(path, video, contact, seed_frame, points, before, after, search, des
             ok, frame = capture.read()
             if not ok:
                 break
+            if face_frames is not None:
+                try:
+                    face_frames.append(frame, frame_number, video.times[frame_number])
+                except (OSError, ValueError, cv2.error):
+                    face_warning = '无法准备面部识别输入帧，已保留球杆分析。'
+                    face_frames = None
             hit = tracker.local if frame_number == seed_frame else tracker.detect(frame, prior)
             if hit is not None:
                 hits[frame_number] = hit
@@ -227,9 +246,15 @@ def analyse(path, video, contact, seed_frame, points, before, after, search, des
                 prior *= .86
     finally:
         capture.release()
+    if face_frames is not None:
+        try:
+            face_landmarks = face_frames.measure(video, face_selection)
+        except ValueError as error:
+            face_warning = str(error)
 
     offsets = [hit.offset for number, hit in hits.items() if lo <= number < contact]
-    has_reference = len(offsets) >= 5 and len(offsets) >= .6 * (contact - lo)
+    has_reference = (len(offsets) >= MIN_TRACKED_FRAMES["before"]
+                     and len(offsets) >= MIN_TRACKED_FRACTION * (contact - lo))
     baseline = float(np.median(offsets)) if has_reference else None
     rows = []
     for number in range(lo, hi):
@@ -240,8 +265,28 @@ def analyse(path, video, contact, seed_frame, points, before, after, search, des
             "tracked": hit is not None,
             "offset_px": hit.offset - baseline if hit is not None and baseline is not None else np.nan,
         })
+        if face_selection is not None:
+            face = face_landmarks.get(number, {})
+            chin = face.get('chin')
+            rows[-1]['chin_x_px'], rows[-1]['chin_y_px'] = chin if chin is not None else (np.nan, np.nan)
+            alignment = chin_alignment(chin, *tracker.endpoints(hit)) if chin is not None and hit is not None else None
+            rows[-1]['chin_to_cue_px'] = alignment[0] if alignment is not None else np.nan
+            if chin is not None:
+                faces[number] = (face, alignment[1] if alignment is not None else None)
     data = pd.DataFrame(rows)
-    replay_timeline = write_overlay(path, video, tracker, baseline, hits, lo, hi, contact, destination)
+    try:
+        diameter, diameter_frames, diameter_total = estimate_ball_diameter(path, video, contact, points)
+    except (ValueError, OSError, cv2.error):
+        diameter, diameter_frames, diameter_total = None, 0, 9
+    data['ball_diameter_px'] = diameter if diameter is not None else np.nan
+    data['offset_ball_diameters'] = data.offset_px / diameter if diameter is not None else np.nan
+    if face_selection is not None:
+        data['chin_to_cue_ball_diameters'] = data.chin_to_cue_px / diameter if diameter is not None else np.nan
+    if face_selection is not None:
+        data.attrs['face_warning'] = face_warning
+    data.attrs['ball_diameter_px'] = diameter
+    data.attrs['ball_diameter_frames'] = (diameter_frames, diameter_total)
+    replay_timeline = write_overlay(path, video, tracker, baseline, hits, lo, hi, contact, destination, faces)
     return data, summarize(data), replay_timeline
 
 
@@ -295,7 +340,7 @@ def replay_slots(video, lo, hi, contact):
     return fps, np.sort(chosen)
 
 
-def write_overlay(path, video, tracker, baseline, hits, lo, hi, contact, destination):
+def write_overlay(path, video, tracker, baseline, hits, lo, hi, contact, destination, faces=None):
     scale = min(1., 1920 / max(video.width, video.height))
     width, height = (max(2, int(dimension * scale) // 2 * 2)
                      for dimension in (video.width, video.height))
@@ -321,6 +366,8 @@ def write_overlay(path, video, tracker, baseline, hits, lo, hi, contact, destina
                         number = lo + index
                         overlay(frame, tracker, hits.get(number), baseline,
                                 video.times[number] - video.times[contact], number, number == contact)
+                        if faces and number in faces:
+                            draw_face(frame, *faces[number])
                         payload = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA).tobytes()
                         for _ in range(repeat):
                             encoder.stdin.write(payload)
