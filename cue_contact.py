@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 
 
-def read_ball_region(path, video, start, stop, shaft_end, axis, normal, short_side):
+def read_ball_region(path, video, seed, shaft_end, axis, normal, short_side):
     corners = np.asarray([
         shaft_end + ahead * axis + side * normal
         for ahead in (-.05 * short_side, .27 * short_side)
@@ -16,6 +16,7 @@ def read_ball_region(path, video, start, stop, shaft_end, axis, normal, short_si
     if right - x < 24 or bottom - y < 24:
         raise ValueError("杆身指向的区域靠近画面边缘，请手动标记触球帧。")
 
+    start, stop = np.searchsorted(video.times, video.times[seed] + np.array([-8., 8.]))
     capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
     frames = []
     try:
@@ -28,7 +29,9 @@ def read_ball_region(path, video, start, stop, shaft_end, axis, normal, short_si
             frames.append(cv2.GaussianBlur(gray, (3, 3), .6))
     finally:
         capture.release()
-    return frames, origin
+    if len(frames) < 8:
+        raise ValueError("母球前后的画面太少，请手动标记触球帧。")
+    return frames, origin, int(start)
 
 
 def ball_candidates(frames, references, shaft_end, axis, normal, short_side):
@@ -75,59 +78,6 @@ def ball_candidates(frames, references, shaft_end, axis, normal, short_side):
         if len(selected) == 5:
             break
     return selected
-
-
-def estimate_ball_diameter(path, video, seed, points):
-    """Estimate an image-space ball diameter from a stable temporal cluster."""
-    first, tip = sorted(np.asarray(points, dtype=float), key=lambda point: (point[1], point[0]))
-    axis = tip - first
-    length = float(np.linalg.norm(axis))
-    if length < 16:
-        return None, 0, 9
-    axis /= length
-    normal = np.array([axis[1], -axis[0]])
-    span = max(4, round(video.fps * .24))
-    start, stop = max(0, seed - span), min(len(video.times), seed + 1)
-    frames, origin = read_ball_region(path, video, start, stop, tip, axis, normal,
-                                     min(video.width, video.height))
-    if len(frames) < 3:
-        return None, 0, 9
-    references = np.unique(np.rint(np.linspace(0, len(frames) - 1, 9)).astype(int))
-    candidates = []
-    for reference in references:
-        candidates.extend(ball_candidates(frames, [int(reference)], tip - origin, axis, normal,
-                                         min(video.width, video.height)))
-    clusters = []
-    for candidate in sorted(candidates, key=lambda item: item[0], reverse=True):
-        _, reference, center, radius = candidate
-        matches = [(np.linalg.norm(center - np.median([item[2] for item in cluster], axis=0)), index)
-                   for index, cluster in enumerate(clusters)]
-        if matches and min(matches)[0] < max(12, .7 * radius):
-            clusters[min(matches)[1]].append(candidate)
-        else:
-            clusters.append([candidate])
-
-    scale = min(video.width, video.height)
-    plausible = []
-    for cluster in clusters:
-        frame_count = len({item[1] for item in cluster})
-        center = np.median([item[2] for item in cluster], axis=0)
-        radius = float(np.median([item[3] for item in cluster]))
-        advance = float((center - (tip - origin)) @ axis)
-        lateral = abs(float((center - (tip - origin)) @ normal))
-        if (frame_count < 4 or radius < .018 * scale or radius > .05 * scale
-                or advance < radius or advance > .22 * scale
-                or lateral > max(17, 1.55 * radius)):
-            continue
-        radii = np.asarray([item[3] for item in cluster], dtype=float)
-        median = float(np.median(radii))
-        mad = float(np.median(np.abs(radii - median)))
-        if mad / median <= .25:
-            plausible.append((advance / median, median, frame_count))
-    if not plausible:
-        return None, 0, len(references)
-    _, radius, frame_count = min(plausible)
-    return 2 * radius, frame_count, len(references)
 
 
 def refine_peak(before, peak, after):
@@ -224,24 +174,15 @@ def suggest_contact(path, video, seed, points):
     axis /= length
     normal = np.array([axis[1], -axis[0]])
     short_side = min(video.width, video.height)
-    seed_time = video.times[seed]
-    sample_times = seed_time + np.array([-2.2, -.95, -.55, -.30, -.12, 0., .35, 1.1])
-    reference_frames = np.searchsorted(video.times, sample_times)
-    # Near the shaft mark, there is less footage to decode and fewer unrelated movements.
-    windows = [tuple(np.searchsorted(video.times, (seed_time - seconds, seed_time + seconds)))
-               for seconds in (1.4, 8.)]
-    for start, stop in dict.fromkeys(windows):
-        frames, origin = read_ball_region(path, video, start, stop, shaft_end, axis, normal, short_side)
-        if len(frames) < 8:
+    frames, origin, start = read_ball_region(path, video, seed, shaft_end, axis, normal, short_side)
+    sample_times = video.times[seed] + np.array([-2.2, -.95, -.55, -.30, -.12, 0., .35, 1.1])
+    references = np.unique(np.clip(np.searchsorted(video.times, sample_times) - start, 0, len(frames) - 1))
+    candidates = ball_candidates(frames, references, shaft_end - origin, axis, normal, short_side)
+    for _, reference, center, radius in candidates:
+        track = track_ball(frames, reference, center, radius)
+        if track is None:
             continue
-        references = np.unique(np.clip(reference_frames - start, 0, len(frames) - 1))
-        candidates = ball_candidates(frames, references, shaft_end - origin, axis, normal, short_side)
-        for _, reference, center, radius in candidates:
-            track = track_ball(frames, reference, center, radius)
-            if track is not None:
-                moving = first_motion(frames, track, radius, axis, normal, video.fps)
-                if moving is not None:
-                    return int(start + moving - 1)
-    if len(frames) < 8:
-        raise ValueError("母球前后的画面太少，请手动标记触球帧。")
+        moving = first_motion(frames, track, radius, axis, normal, video.fps)
+        if moving is not None:
+            return start + moving - 1
     raise ValueError("未找到足够清晰的母球起动。可在靠近击球的清晰帧重标杆身，或逐帧手动确认。")
