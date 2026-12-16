@@ -34,17 +34,18 @@ export default function ({ parentElement, data, setTriggerValue }) {
   ];
 
   function paint() {
-    hint.textContent = state.tooClose ? "第二点太近。已保留第 1 点，请沿杆身往远处点。"
+    hint.textContent = data.pickPlayer ? "请点目标球员的脸部中央。关闭「选球员模式」后可继续标杆身。"
+      : state.tooClose ? "第二点太近。已保留第 1 点，请沿杆身往远处点。"
       : state.pending.length === 1 ? "已选第 1 点。请沿同一段杆身点第 2 点。"
       : state.saving ? "正在保存杆身标记…"
       : state.pending.length === 2 ? "已选 2 点。确认绿线沿着杆身，再点「确认杆身」。"
       : data.points.length === 2 ? "杆身已标记。想重标时，重新点两个位置。"
       : "请点击木色杆身中线上的第 1 点。";
-    undoButton.disabled = state.saving || !state.pending.length;
+    undoButton.disabled = data.pickPlayer || state.saving || !state.pending.length;
     canvas.classList.toggle("is-zoomed", state.zoom > 1);
     zoomIn.disabled = state.zoom >= 8;
     zoomOut.disabled = state.zoom <= 1;
-    confirmButton.disabled = state.saving || state.pending.length !== 2;
+    confirmButton.disabled = data.pickPlayer || state.saving || state.pending.length !== 2;
     const area = view();
     if (!image.complete || !image.naturalWidth) return;
     context.drawImage(image, area.left * image.width, area.top * image.height,
@@ -61,6 +62,14 @@ export default function ({ parentElement, data, setTriggerValue }) {
       context.stroke();
     }
     const scale = canvas.height / Math.max(1, canvas.getBoundingClientRect().height);
+    if (data.player) {
+      const [x, y] = toCanvas(data.player, area);
+      context.beginPath();
+      context.arc(x, y, 10 * scale, 0, Math.PI * 2);
+      context.strokeStyle = "#ed9bff";
+      context.lineWidth = 3 * scale;
+      context.stroke();
+    }
     for (const [index, [x, y]] of marks.entries()) {
       context.beginPath();
       context.arc(x, y, 8 * scale, 0, Math.PI * 2);
@@ -126,9 +135,14 @@ export default function ({ parentElement, data, setTriggerValue }) {
   }
 
   canvas.addEventListener("click", event => {
-    if (dragged || !image.naturalWidth || state.pending.length === 2) return;
+    if (dragged || !image.naturalWidth) return;
     const [x, y] = sourcePosition(event);
     const point = [Math.round(x * (data.width - 1)), Math.round(y * (data.height - 1))];
+    if (data.pickPlayer) {
+      setTriggerValue("player", { frame: data.frame, point });
+      return;
+    }
+    if (state.pending.length === 2) return;
     if (state.pending.length === 1) {
       const [firstX, firstY] = state.pending[0];
       state.tooClose = Math.hypot(point[0] - firstX, point[1] - firstY) < data.minSpan;
