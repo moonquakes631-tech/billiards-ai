@@ -5,6 +5,7 @@
 .verify-*/
 .setup-*/
 /.cue-*/
+/.video-history/
 __pycache__/
 *.py[cod]
 /tools/ffmpeg/

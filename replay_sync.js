@@ -1,7 +1,7 @@
 export default function ({ parentElement, data }) {
   const status = parentElement.querySelector("[data-playback-time]");
   const signed = (value, digits) => (value > 0 ? "+" : "") + value.toFixed(digits);
-  const { fps, slots, times, offsets, firstFrame } = data;
+  const { fps, slots, times, series, firstFrame } = data;
   let unbind = () => {};
   let currentVideo;
   let currentChart;
@@ -19,16 +19,19 @@ export default function ({ parentElement, data }) {
       position: "absolute", inset: "0", zIndex: "2", pointerEvents: "none", overflow: "hidden",
     });
     cursor.setAttribute("aria-hidden", "true");
-    const line = document.createElement("div");
-    Object.assign(line.style, {
-      position: "absolute", width: "2px", background: "#2165bd", transform: "translateX(-50%)",
+    const panels = series.map(item => {
+      const line = document.createElement("div");
+      Object.assign(line.style, {
+        position: "absolute", width: "2px", background: "#2165bd", transform: "translateX(-50%)",
+      });
+      const dot = document.createElement("div");
+      Object.assign(dot.style, {
+        position: "absolute", width: "10px", height: "10px", borderRadius: "50%",
+        background: "#2165bd", border: "2px solid white", transform: "translate(-50%, -50%)",
+      });
+      cursor.append(line, dot);
+      return { ...item, line, dot };
     });
-    const dot = document.createElement("div");
-    Object.assign(dot.style, {
-      position: "absolute", width: "10px", height: "10px", borderRadius: "50%",
-      background: "#2165bd", border: "2px solid white", transform: "translate(-50%, -50%)",
-    });
-    cursor.append(line, dot);
     chart.append(cursor);
 
     const resetView = bindReplayZoom(video, replayControls, events.signal);
@@ -43,26 +46,32 @@ export default function ({ parentElement, data }) {
     const decodedFrames = typeof video.requestVideoFrameCallback === "function";
 
     function paint() {
-      const x = chart._fullLayout?.xaxis;
-      const y = chart._fullLayout?.yaxis;
-      if (currentRow === undefined || typeof x?.d2p !== "function"
-          || typeof y?.d2p !== "function") return;
+      if (currentRow === undefined) return;
       const time = times[currentRow];
-      const value = offsets[currentRow];
-      const left = x.d2p(time);
-      const top = Number.isFinite(value) ? y.d2p(value) : NaN;
-      cursor.hidden = !Number.isFinite(left) || left < -1 || left > x._length + 1;
-      line.style.left = (x._offset + left) + "px";
-      line.style.top = y._offset + "px";
-      line.style.height = y._length + "px";
-      dot.hidden = !Number.isFinite(top) || top < 0 || top > y._length;
-      if (!dot.hidden) {
-        dot.style.left = line.style.left;
-        dot.style.top = (y._offset + top) + "px";
+      const details = [];
+      for (const { label, axis, verticalAxis, values, line, dot } of panels) {
+        const x = chart._fullLayout?.[axis];
+        const y = chart._fullLayout?.[verticalAxis];
+        const value = values[currentRow];
+        const left = x?.d2p?.(time);
+        const top = Number.isFinite(value) ? y?.d2p?.(value) : NaN;
+        line.hidden = !Number.isFinite(left) || !y || left < -1 || left > x._length + 1;
+        dot.hidden = line.hidden || !Number.isFinite(top) || top < 0 || top > y._length;
+        if (!line.hidden) {
+          line.style.left = (x._offset + left) + "px";
+          line.style.top = y._offset + "px";
+          line.style.height = y._length + "px";
+        }
+        if (!dot.hidden) {
+          dot.style.left = line.style.left;
+          dot.style.top = (y._offset + top) + "px";
+        }
+        const detail = Number.isFinite(value)
+          ? (axis === "xaxis" ? signed(value, 2) : value.toFixed(2)) + " px" : "无有效测量";
+        details.push(label + " " + detail);
       }
-      const detail = Number.isFinite(value) ? signed(value, 2) + " px" : "该帧无有效测量";
       status.textContent = "当前 " + signed(time, 3) + " s · 第 " + (firstFrame + currentRow)
-        + " 帧 · " + detail;
+        + " 帧 · " + details.join(" · ");
     }
 
     function adjacentSlot(direction) {
@@ -151,13 +160,16 @@ export default function ({ parentElement, data }) {
     }
 
     function pointerTime(event) {
-      const { xaxis: x, yaxis: y } = chart._fullLayout || {};
-      if (typeof x?.p2d !== "function" || !y) return NaN;
       const bounds = chart.getBoundingClientRect();
-      const left = event.clientX - bounds.left - x._offset;
-      const top = event.clientY - bounds.top - y._offset;
-      if (left < 0 || left > x._length || top < 0 || top > y._length) return NaN;
-      return x.p2d(left);
+      for (const { axis, verticalAxis } of panels) {
+        const x = chart._fullLayout?.[axis];
+        const y = chart._fullLayout?.[verticalAxis];
+        if (typeof x?.p2d !== "function" || !y) continue;
+        const left = event.clientX - bounds.left - x._offset;
+        const top = event.clientY - bounds.top - y._offset;
+        if (left >= 0 && left <= x._length && top >= 0 && top <= y._length) return x.p2d(left);
+      }
+      return NaN;
     }
 
     let press;

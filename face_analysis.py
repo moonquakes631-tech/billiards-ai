@@ -17,6 +17,7 @@ FACE_MODEL = ROOT / 'tools/mediapipe/face_landmarker.task'
 class FaceSelection:
     frame: int
     point: tuple
+    manual: bool = False
 
 
 def ready():
@@ -33,9 +34,14 @@ class FaceFrames:
     def append(self, frame, number, time_s):
         h, w = frame.shape[:2]
         unit = min(h, w)
-        x, y = self.selection.point
-        left, right = max(0, int(x - .24 * unit)), min(w, int(x + .24 * unit))
-        top, bottom = max(0, int(y - .30 * unit)), min(h, int(y + .24 * unit))
+        if self.selection is None:
+            left, top, right, bottom = 0, 0, w, h
+        else:
+            x, y = self.selection.point
+            if not self.selection.manual:
+                y -= .035 * unit
+            left, right = max(0, int(x - .24 * unit)), min(w, int(x + .24 * unit))
+            top, bottom = max(0, int(y - .30 * unit)), min(h, int(y + .24 * unit))
         self.transform = np.array([(left / w, top / h), ((right - left) / w, (bottom - top) / h)])
         frame = frame[top:bottom, left:right]
         h, w = frame.shape[:2]
@@ -48,7 +54,7 @@ class FaceFrames:
         jpeg.tofile(self.directory / f'{number}.jpg')
         self.samples.append([number, float(time_s)])
 
-    def measure(self, video, selection):
+    def detect(self):
         (self.directory / 'frames.json').write_text(json.dumps(self.samples), encoding='utf-8')
         try:
             subprocess.run([str(PYTHON), '-B', str(ROOT / 'face_worker.py'), str(self.directory)],
@@ -68,7 +74,41 @@ class FaceFrames:
                 for person in sample[1]:
                     for point in person.values():
                         point[:2] = (origin + np.asarray(point[:2]) * extent).tolist()
-        return select_player(raw, video, selection)
+        return raw
+
+    def measure(self, video, selection, shaft=None):
+        raw = self.detect()
+        if selection is None:
+            selection = choose_chin(raw, video, shaft)
+        selected = select_player(raw, video, selection)
+        if selection.manual:
+            selected[selection.frame]['chin'] = tuple(np.rint(selection.point).astype(int))
+        return selected
+
+
+def choose_chin(raw, video, shaft):
+    size = np.array([video.width, video.height])
+    unit = min(size)
+    first, tip = sorted(np.asarray(shaft), key=lambda point: (point[1], point[0]))
+    axis = (tip - first) / np.linalg.norm(tip - first)
+    normal = np.array([axis[1], -axis[0]])
+    candidates = []
+    for number, people in raw:
+        matches = []
+        for person in people:
+            chin = np.asarray(person['chin'][:2]) * size
+            ahead = (first - chin) @ axis
+            lateral = abs((first - chin) @ normal)
+            if -.04 * unit <= ahead <= .24 * unit and lateral <= .075 * unit:
+                matches.append((lateral + .25 * abs(ahead), chin))
+        matches.sort(key=lambda item: item[0])
+        if matches and (len(matches) == 1 or matches[1][0] - matches[0][0] > .025 * unit):
+            cost, chin = matches[0]
+            candidates.append((cost, number, tuple(chin.tolist())))
+    if not candidates:
+        raise ValueError('杆轴附近没有辨认出唯一的下巴。可在右侧选择「校正下巴」。')
+    _, number, chin = min(candidates)
+    return FaceSelection(number, chin)
 
 
 def select_player(raw, video, selection):
@@ -78,8 +118,8 @@ def select_player(raw, video, selection):
     seed = selection.frame
     heads = []
     for face in detections.get(seed, []):
-        center = np.asarray(face['center'][:2]) * size
-        distance = np.linalg.norm(center - selection.point)
+        chin = np.asarray(face['chin'][:2]) * size
+        distance = np.linalg.norm(chin - selection.point)
         if distance <= .14 * unit:
             heads.append((distance, face))
     heads.sort(key=lambda item: item[0])

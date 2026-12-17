@@ -34,7 +34,7 @@ export default function ({ parentElement, data, setTriggerValue }) {
   ];
 
   function paint() {
-    hint.textContent = data.pickPlayer ? "请点目标球员的脸部中央。关闭「选球员模式」后可继续标杆身。"
+    hint.textContent = data.pickPlayer ? "请直接点目标球员的下巴尖。关闭点选后可继续标杆身。"
       : state.tooClose ? "第二点太近。已保留第 1 点，请沿杆身往远处点。"
       : state.pending.length === 1 ? "已选第 1 点。请沿同一段杆身点第 2 点。"
       : state.saving ? "正在保存杆身标记…"

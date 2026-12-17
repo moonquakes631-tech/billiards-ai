@@ -1,19 +1,23 @@
 from base64 import b64decode, b64encode
-from hashlib import sha256
+from datetime import datetime
 from math import ceil
 from pathlib import Path
+from sqlite3 import Error as HistoryError
 from uuid import uuid4
 from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
-import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 from cue_analysis import MIN_TRACKED_FRACTION, MIN_TRACKED_FRAMES, ROOT, analyse, inspect, read_frame
 from cue_contact import suggest_contact
+from cue_auto import suggest_chin, suggest_shot
 from face_analysis import FACE_MODEL, FaceSelection, chin_summary, ready as face_ready
-from scoring import RUBRIC_VERSION, score_front
+from dataclasses import asdict
+from scoring import ScoreResult, score_front
+from video_history import VIDEO_TYPES, VideoHistory
 
 
 # Frame numbers here are zero-based source indices. The UI shows one-based frames.
@@ -23,8 +27,7 @@ SAMPLES = {
     "A007.mp4": (358, 344, [(508, 866), (517, 914)], 25),
     "微信正面.mp4": (179, 174, [(377, 684), (376, 731)], 18),
 }
-FRONT_VIDEOS = ROOT.parent / "台球正面视频"
-VIDEO_TYPES = ("mp4", "mov", "m4v", "avi", "mkv")
+HISTORY = VideoHistory(ROOT / ".video-history")
 
 st.set_page_config(page_title="台球 · 单杆动作分析", layout="wide")
 st.html("""
@@ -144,48 +147,60 @@ def preview(path, index):
 def select_video():
     mode, selection = st.columns([1, 2])
     with mode:
-        source = st.radio("视频来源", ["试拍样例", "正面素材", "本地上传"], horizontal=True)
+        source = st.radio("视频来源", ["本地上传", "历史记录", "试拍样例"], horizontal=True)
     with selection:
         if source == "试拍样例":
             name = st.selectbox("选择试拍视频", list(SAMPLES))
-            return ROOT / "samples" / name, SAMPLES[name]
-        if source == "正面素材":
-            paths = sorted(
-                (path.relative_to(FRONT_VIDEOS).as_posix() for path in FRONT_VIDEOS.rglob("*")
-                 if path.suffix[1:].lower() in VIDEO_TYPES and path.is_file()),
-                key=str.casefold,
-            )
-            if not paths:
-                st.info("将视频放入项目旁的「台球正面视频」文件夹，然后刷新页面。")
-                return None, None
-            name = st.selectbox("选择正面视频", paths)
-            return FRONT_VIDEOS / name, None
-        uploaded = st.file_uploader("上传一段单杆视频", type=VIDEO_TYPES)
-    if uploaded is None:
-        return None, None
-    buffer = uploaded.getbuffer()
-    if "uploads" not in st.session_state:
-        st.session_state.uploads = TemporaryDirectory(prefix=".cue-uploads-", dir=ROOT)
-    path = (Path(st.session_state.uploads.name)
-            / (sha256(buffer).hexdigest() + Path(uploaded.name).suffix.lower()))
-    if not path.exists():
-        path.write_bytes(buffer)
-        previous = st.session_state.get("upload_path")
-        if previous and previous != path:
-            previous.unlink(missing_ok=True)
-    st.session_state.upload_path = path
-    return path, None
+            return ROOT / "samples" / name, SAMPLES[name], None, False
+        if source == "历史记录":
+            try:
+                entries = {row["id"]: row for row in HISTORY.entries()}
+            except (OSError, HistoryError) as error:
+                st.error(f"无法读取本地历史记录：{error}")
+                return None, None, None, False
+            if not entries:
+                st.info("上传过的视频会出现在这里，可随时重新打开。")
+                return None, None, None, False
+
+            def history_label(key):
+                entry = entries[key]
+                when = datetime.fromisoformat(entry["created_at"]).astimezone()
+                return f"{when:%Y-%m-%d %H:%M:%S} · {entry['name']}"
+
+            selected = st.selectbox("选择已上传的视频", list(entries), format_func=history_label)
+            return HISTORY.path_for(entries[selected]), None, entries[selected]['submission'], True
+
+        uploaded = st.file_uploader("拖入单杆视频，或点击选取文件", type=VIDEO_TYPES)
+        st.caption("支持从文件资源管理器或能拖出视频文件的应用拖入。视频会保存到本机历史记录。")
+        if uploaded is None:
+            return None, None, None, False
+        try:
+            path = HISTORY.save(uploaded.file_id, uploaded.name, uploaded.getbuffer())
+        except (ValueError, OSError, HistoryError) as error:
+            st.error(f"无法保存上传的视频：{error}")
+            return None, None, None, False
+        return path, None, uploaded.file_id, False
 
 
-def initialize(path, preset, video):
+def initialize(path, preset, video, identity, marks):
     state = st.session_state
-    if state.get("current_path") == str(path):
+    if state.get("current_path") == identity:
         return
     suggested, seed, points, search = preset or (len(video.times) // 2, None, [], 24)
-    state.update(current_path=str(path), frame_number=min(len(video.times), suggested + 1),
+    state.update(current_path=identity, before=1.15, after=.42, frame_number=min(len(video.times), suggested + 1),
                  frame_slider=min(len(video.times), suggested + 1), contact=None,
                  seed_frame=seed, seed_points=points, search=search, revision=0, report=None,
-                 contact_candidate=None, preview_jump=None, player_pick=None)
+                 contact_candidate=None, preview_jump=None, player_pick=None, auto_chin=None)
+    if marks:
+        state.update(marks)
+        for field in ("player_pick", "auto_chin"):
+            if state[field]:
+                frame, point = state[field]
+                marks[field] = state[field] = (frame, tuple(point))
+        index = state.contact if state.contact is not None else state.seed_frame
+        if index is not None:
+            state.frame_number = state.frame_slider = index + 1
+    state.saved_marks = marks
     state.picker_key = uuid4().hex
 
 
@@ -217,7 +232,7 @@ def mark_shaft(path, video, index, pick_player=False):
         data={"jpeg": preview(path, index), "frame": index, "width": video.width,
               "height": video.height, "points": points, "focus": focus, "revision": state.revision,
                "minSpan": 16, "viewer": state.picker_key, "pickPlayer": pick_player,
-               "player": state.player_pick[1] if state.player_pick and state.player_pick[0] == index else None},
+               "player": chin_pick_at(state, index)},
         on_segment_change=lambda: None,
         on_player_change=lambda: None,
     )
@@ -247,12 +262,17 @@ def fmt(value):
     return f"{value:.2f} px" if value is not None else "无法评价"
 
 
+def chin_pick_at(state, index):
+    pick = state.player_pick or state.auto_chin
+    return pick[1] if pick and pick[0] == index else None
+
+
 def results_view(report):
     data, metrics, (fps, slots), clip = report
     st.subheader("分析结果")
     chin_distance, chin_frames, chin_total = chin_summary(data) if 'chin_to_cue_px' in data else (None, 0, 0)
     ball_diameter = data.attrs.get('ball_diameter_px')
-    score = score_front(metrics['before'][0], chin_distance, ball_diameter)
+    score = ScoreResult(**data.attrs['score'])
     st.subheader("正面动作评分 · 试行")
     if score.total is None:
         st.metric("综合分", "暂不可评分")
@@ -274,8 +294,8 @@ def results_view(report):
     chin_card.caption(f"偏离约 {score.chin_ratio:.2f} 个球径 · 权重 20%"
                       if score.chin_ratio is not None else "需要有效的下巴和杆轴测量")
     ball_frames, ball_samples = data.attrs.get('ball_diameter_frames', (0, 9))
-    st.caption(f"规则 {RUBRIC_VERSION} · 暂定分档，尚未用教练评分校准；球径 {ball_diameter:.1f} px（候选帧 {ball_frames}/{ball_samples}）。"
-               if ball_diameter is not None else f"规则 {RUBRIC_VERSION} · 球径估计不可靠，本次不出分。")
+    st.caption(f"规则 {score.rubric_version} · 暂定分档，尚未用教练评分校准；球径 {ball_diameter:.1f} px（候选帧 {ball_frames}/{ball_samples}）。"
+               if ball_diameter is not None else f"规则 {score.rubric_version} · 球径估计不可靠，本次不出分。")
     with st.expander("试行分档（待教练核对）"):
         st.table([
             {"分数": "5", "运杆横摆 / 球径": "≤0.05", "下巴离杆轴 / 球径": "≤0.10"},
@@ -306,11 +326,10 @@ def results_view(report):
                     card.caption("击球前有效跟踪不足，未能建立偏移参考线。")
         if any(item[0] is None for item in metrics.values()):
             st.warning("跟踪不足不代表动作不好；请检查回放，或重选击球前后都清晰的杆身。")
-    if 'chin_to_cue_px' in data:
-        if data.attrs.get('face_warning'):
-            st.warning(data.attrs['face_warning'])
-        elif not FACE_MODEL.is_file():
-            st.info("未安装面部模型。运行 setup_pose.ps1 可补装。")
+    if data.attrs.get('face_warning'):
+        st.warning(data.attrs['face_warning'])
+    elif not FACE_MODEL.is_file():
+        st.info("未安装面部模型。运行 setup_pose.ps1 可补装。")
 
     replay, trace = st.columns([1, 2])
     with replay.container(key="cue-replay-media"):
@@ -346,29 +365,46 @@ def results_view(report):
         """)
         st.caption("滚轮以光标为中心缩放，放大后可拖动画面。青色是杆身，橙点是下巴，橙线为下巴到杆轴的距离。")
     with trace.container(key="cue-replay-plot"):
-        st.write("**横向偏移随时间变化**")
+        st.write("**球杆与下巴随时间变化**" if 'chin_to_cue_px' in data else "**横向偏移随时间变化**")
+        series = [{
+            "label": "球杆偏移", "axis": "xaxis", "verticalAxis": "yaxis",
+            "values": [float(value) if np.isfinite(value) else None for value in data.offset_px],
+        }]
+        has_chin = 'chin_to_cue_px' in data
+        if has_chin:
+            series.append({
+                "label": "下巴距离", "axis": "xaxis2", "verticalAxis": "yaxis2",
+                "values": [float(value) if np.isfinite(value) else None for value in data.chin_to_cue_px],
+            })
         replay_sync(key="replay-clock", data={
             "fps": fps, "slots": slots.tolist(), "times": data.time_s.tolist(),
-            "offsets": [float(value) if np.isfinite(value) else None for value in data.offset_px],
-            "firstFrame": int(data.frame.iloc[0]),
+            "series": series, "firstFrame": int(data.frame.iloc[0]),
         })
-        fig = go.Figure()
-        for name, label, color in (("before", "击球前", "#157c61"), ("after", "击球后", "#b66b20")):
-            subset = data[data.phase == name]
-            fig.add_scatter(x=subset.time_s, y=subset.offset_px, customdata=subset.frame.tolist(),
-                            mode="lines+markers", name=label, line={"color": color, "width": 2},
-                            marker={"size": 4}, connectgaps=False,
-                            hovertemplate="第 %{customdata} 帧<br>%{x:+.3f} s<br>%{y:+.2f} px<extra></extra>")
-        contact = data[data.phase == "contact"].dropna(subset=["offset_px"])
-        if not contact.empty:
-            fig.add_scatter(x=contact.time_s, y=contact.offset_px, name="触球帧",
-                            customdata=contact.frame.tolist(),
-                            mode="markers", marker={"color": "#596b65", "size": 8})
-        fig.add_hline(y=0, line_dash="dot", line_color="#91a39b")
-        fig.add_vline(x=0, line_dash="dash", line_color="#64756e")
-        fig.update_layout(height=380, margin={"l": 16, "r": 16, "t": 20, "b": 20},
-                          xaxis_title="相对触球时间（s）", yaxis_title="相对参考位置（px）",
-                          legend={"orientation": "h", "y": 1.12}, dragmode="zoom", clickmode="none")
+        fig = make_subplots(rows=len(series), cols=1, shared_xaxes=True, vertical_spacing=.13)
+        columns = ["offset_px"] + (["chin_to_cue_px"] if has_chin else [])
+        for row, column in enumerate(columns, start=1):
+            for phase, label, color in (("before", "击球前", "#157c61"), ("after", "击球后", "#b66b20"),
+                                        ("contact", "触球帧", "#596b65")):
+                subset = data[data.phase == phase]
+                fig.add_scatter(
+                    x=subset.time_s, y=subset[column], customdata=subset.frame.tolist(),
+                    mode="markers" if phase == "contact" else "lines+markers",
+                    name=label, legendgroup=phase, showlegend=row == 1,
+                    line={"color": color, "width": 2}, marker={"color": color, "size": 8 if phase == "contact" else 4},
+                    connectgaps=False, row=row, col=1,
+                    hovertemplate="第 %{customdata} 帧<br>%{x:+.3f} s<br>%{y:.2f} px<extra></extra>",
+                )
+        fig.add_hline(y=0, row=1, col=1, line_dash="dot", line_color="#91a39b")
+        fig.update_yaxes(title_text="球杆偏移（px）", row=1, col=1)
+        if has_chin:
+            fig.update_yaxes(title_text="下巴到杆轴（px）", rangemode="tozero", row=2, col=1)
+            if not data.chin_to_cue_px.notna().any():
+                st.caption("这段视频没有同时识别到下巴和杆轴的有效帧，下巴曲线留空。")
+        fig.add_vline(x=0, line_dash="dash", line_color="#64756e", exclude_empty_subplots=False)
+        fig.update_xaxes(title_text="相对触球时间（s）", row=len(series), col=1)
+        fig.update_layout(height=610 if has_chin else 380,
+                          margin={"l": 16, "r": 16, "t": 20, "b": 20},
+                          legend={"orientation": "h", "y": 1.08}, dragmode="zoom", clickmode="none")
         if not data.empty:
             fig.update_xaxes(range=[min(-.05, float(data.time_s.min())),
                                     max(.05, float(data.time_s.max()))])
@@ -392,38 +428,72 @@ def results_view(report):
 
 
 def main():
-    path, preset = select_video()
+    path, preset, submission, history = select_video()
     if path is None:
         return
+    state = st.session_state
+    marks = None
+    version = None
+    if history:
+        try:
+            versions = HISTORY.versions(submission)
+            draft = HISTORY.draft(submission)
+            labels = {}
+            for row in versions:
+                when = datetime.fromisoformat(row["created_at"]).astimezone()
+                score = "暂不可评分" if row["total"] is None else f"{row['total']:.0f} 分"
+                labels[row["id"]] = f"#{row['id']} · {when:%Y-%m-%d %H:%M:%S} · {score}"
+            if draft:
+                labels[0] = "继续编辑未分析的标记草稿"
+            if labels:
+                version = st.selectbox("分析版本（最新在前）", list(labels), format_func=labels.get,
+                                       key=f"versions-{submission}-{state.get('archive_epoch', 0)}")
+            if version:
+                cache_key = (submission, version)
+                if state.get("archive_key") != cache_key:
+                    state.archive_data = HISTORY.restore(submission, version)
+                    state.archive_key = cache_key
+                marks, report = state.archive_data
+                if not st.toggle("查看标记并重新分析", key=f"edit-{version}"):
+                    state.current_path = None
+                    results_view(report)
+                    return
+                if draft:
+                    st.caption("修改此版本的标记或设置会更新这条视频的草稿，已保存的分析版本保持不变。")
+            else:
+                marks = draft
+        except (HistoryError, OSError, ValueError, KeyError, TypeError) as error:
+            st.warning(f"无法读取分析记录，可重新标记分析。{error}")
+            marks = None
     try:
         video = video_info(path)
     except (ValueError, OSError) as error:
         st.error(f"无法读取视频。{error}")
         return
-    initialize(path, preset, video)
-    state = st.session_state
+    initialize(path, preset, video, (str(path), submission, history, version), marks)
     if state.preview_jump is not None:
         state.frame_number = state.frame_slider = state.preview_jump
         state.preview_jump = None
     st.caption(f"{video.width} × {video.height} · {video.fps:.2f} fps · "
                f"{len(video.times)} 帧 · {video.timing}")
 
-    available = face_ready()
-    use_face = st.checkbox("分析下巴与杆轴对齐", disabled=not available, key=f"face-{state.picker_key}")
-    if not available:
-        st.caption("面部识别未安装；可在项目目录运行 setup_pose.ps1，原有球杆分析不受影响。")
-    face_selection = None
-    pick_player = False
-    if use_face:
-        pick_player = st.toggle("切换到选球员模式", key=f"pick-player-{state.picker_key}",
-                                help="在靠近击球且脸部清楚的一帧点球员脸部中央；关闭后恢复杆身标记。")
-        if state.player_pick:
-            face_selection = FaceSelection(*state.player_pick)
-            st.caption(f"球员标记在第 {face_selection.frame + 1} 帧。")
-        else:
-            st.info("打开选球员模式，在击球附近的一帧点目标球员的脸部中央。")
-
     viewer, controls = st.columns([3, 2], gap="large")
+    available = face_ready()
+    with controls:
+        automatic = st.button("自动分析", type="primary", width="stretch")
+        with st.expander("微调下巴"):
+            pick_player = st.toggle("在画面上点下巴", disabled=not available,
+                                    key=f"pick-player-{state.picker_key}")
+            st.caption("在触球附近的清晰帧直接点下巴尖。关闭点选后可继续调整杆身。")
+            pick = state.player_pick or state.auto_chin
+            if pick:
+                st.caption(f"{'手动标记' if state.player_pick else '自动定位'}在第 {pick[0] + 1} 帧。")
+                if st.button("恢复自动下巴"):
+                    state.player_pick = None
+                    st.rerun()
+        if not available:
+            st.caption("下巴分析需要面部模型。可运行 setup_pose.ps1 安装。")
+    face_selection = FaceSelection(*state.player_pick, manual=True) if available and state.player_pick else None
     with viewer:
         st.subheader("检查视频帧")
         index = frame_controls(video)
@@ -487,10 +557,26 @@ def main():
                 state.revision += 1
                 st.rerun()
         with st.expander("分析设置"):
-            before = st.number_input("击球前时窗（秒）", .15, 4., 1.15, .05)
-            after = st.number_input("击球后时窗（秒）", .10, 2., .42, .05)
+            before = st.number_input("击球前时窗（秒）", .15, 4., state.before, .05, key=f"before-{state.picker_key}")
+            after = st.number_input("击球后时窗（秒）", .10, 2., state.after, .05, key=f"after-{state.picker_key}")
             search = st.slider("横向搜索半宽（原画面像素）", 8, 70,
                                key=f"search-{state.picker_key}", value=state.search)
+        if automatic:
+            try:
+                with st.spinner("正在自动定位杆身和触球帧…"):
+                    if state.seed_frame is None:
+                        seed, points, contact = suggest_shot(path, video)
+                        state.seed_frame, state.seed_points = seed, points
+                        state.revision += 1
+                        if state.contact is None:
+                            state.contact = contact
+                    if state.contact is None:
+                        state.contact = (state.contact_candidate if state.contact_candidate is not None
+                                         else suggest_contact(path, video, state.seed_frame, state.seed_points))
+                    state.contact_candidate = None
+            except (ValueError, OSError, cv2.error) as error:
+                st.warning(str(error))
+                automatic = False
         options = (state.contact, state.seed_frame, tuple(map(tuple, state.seed_points)),
                    before, after, search, face_selection)
         ready = (state.contact is not None and state.seed_frame is not None
@@ -498,21 +584,66 @@ def main():
         if ready and state.contact in (0, len(video.times) - 1):
             st.warning("请选择视频中间的触球帧，给击球前后各留一段画面。")
             ready = False
-        if use_face and face_selection is None:
-            ready = False
         if ready and face_selection and not -before <= video.times[face_selection.frame] - video.times[state.contact] < after:
-            st.warning("球员标记不在分析时窗内，请在触球附近重新点选球员。")
+            st.warning("下巴标记不在分析时窗内，请在触球附近重新点选下巴，或恢复自动定位。")
             ready = False
-        if st.button("开始分析", type="primary", disabled=not ready, width="stretch"):
+        def current_marks():
+            return dict(contact=state.contact, seed_frame=state.seed_frame, seed_points=state.seed_points,
+                        player_pick=state.player_pick, auto_chin=state.auto_chin,
+                        before=before, after=after, search=search)
+
+        manual_run = st.button("开始分析", disabled=not ready, width="stretch")
+        if ready and (automatic or manual_run):
             state.report = None
             try:
                 with st.spinner("正在定位球杆并生成回放…"), TemporaryDirectory(prefix=".cue-result-", dir=ROOT) as temp:
                     output = Path(temp) / "cue-replay.mp4"
-                    result = analyse(path, video, *options[:-1], output, face_selection=face_selection)
+                    effective = face_selection
+                    face_warning = None
+                    if available and effective is None:
+                        try:
+                            effective = suggest_chin(path, video, state.contact, before, state.seed_points)
+                            state.auto_chin = (effective.frame, effective.point)
+                        except (ValueError, OSError, cv2.error) as error:
+                            state.auto_chin = None
+                            face_warning = str(error)
+                    result = analyse(path, video, *options[:-1], output, face_selection=effective)
+                    if face_warning:
+                        result[0].attrs['face_warning'] = face_warning
+                    data, metrics, _ = result
+                    distance = chin_summary(data)[0] if "chin_to_cue_px" in data else None
+                    data.attrs["score"] = asdict(score_front(metrics["before"][0], distance,
+                                                              data.attrs.get("ball_diameter_px")))
                     state.report = (options, *result, output.read_bytes())
+                    state.archived_report = False
+                    if submission:
+                        try:
+                            HISTORY.archive(submission, current_marks(), state.report[1:])
+                        except (OSError, HistoryError, ValueError, TypeError) as error:
+                            st.warning(f"本次结果仅在当前页面可用，保存失败：{error}")
+                            automatic = False
+                        else:
+                            state.archived_report = True
+                            state.saved_marks = current_marks()
+                            if history:
+                                state.archive_epoch = state.get("archive_epoch", 0) + 1
+                                state.current_path = None
+                                st.rerun()
+                    if automatic:
+                        state.preview_jump = state.contact + 1
+                        st.rerun()
             except (ValueError, OSError, cv2.error) as error:
                 st.error(f"分析失败。{error}")
+    if submission and current_marks() != state.saved_marks and (
+            state.saved_marks or state.contact is not None or state.seed_frame is not None or state.player_pick):
+        try:
+            HISTORY.save_draft(submission, current_marks())
+            state.saved_marks = current_marks()
+        except (OSError, HistoryError, ValueError, TypeError) as error:
+            st.warning(f"标记草稿保存失败：{error}")
     if state.report and state.report[0] == options:
+        if submission and state.get("archived_report"):
+            st.caption("本次分析和标记已保存到历史记录。")
         results_view(state.report[1:])
     elif state.report:
         st.info("标记或设置已更新。点击「开始分析」刷新结果。")
